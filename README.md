@@ -1,4 +1,26 @@
-# helium-windows
+# helium-windows (EXEPERT embed build)
+
+> [!IMPORTANT]
+> **This is a modified version of helium-windows. It is not the official one.**
+> EXEPERT has changed it since 11 December 2026 to build Helium as a page
+> engine that another program embeds. The official project is
+> [imputnet/helium-windows](https://github.com/imputnet/helium-windows). The
+> authors of Helium have no part in this fork and give no support for it.
+>
+> What differs from the official repository:
+>
+> - `patches/exepert/`, applied last by `patches/series`: a `sharedTexture`
+>   format for the DevTools `Page.startScreencast` command, the
+>   `--exepert-embed` switch, and a notice in the built program that says it
+>   is a modified build.
+> - `.github/workflows/embed-build.yml` and `embed-stage.yml`, and two changes
+>   to `.github/actions/stage` they need (an encrypted build-tree artifact, and
+>   a way not to upload a finished tree).
+> - `.gitmodules` points at the fork of Helium next to this one.
+>
+> No binaries are published from this repository. Everything here stays under
+> the licences named below: GPL-3.0 for what is Helium's own and for these
+> changes.
 
 Windows packaging for [Helium](https://github.com/imputnet/helium).
 
