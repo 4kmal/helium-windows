@@ -1,0 +1,34 @@
+EXEPERT embed: say in the built program that it is a modified build.
+
+Not part of Helium. Added by EXEPERT on 2026-12-11 to a modified copy of
+Helium (https://github.com/imputnet/helium) and distributed under the same
+terms as Helium's own patches, GPL-3.0.
+
+GPL-3.0 section 5(a) asks that a modified work carries prominent notices
+saying that it was modified, with a date. Wherever the browser shows its
+version (helium://version and the About page of the settings) the version
+is followed by "modified, EXEPERT embed", and the version resource of the
+Windows binaries says the same in its Comments value.
+
+--- a/chrome/app/chrome_version.rc.version
++++ b/chrome/app/chrome_version.rc.version
+@@ -38,6 +38,7 @@ BEGIN
+             VALUE "ProductShortName", "@PRODUCT_SHORTNAME@"
+             VALUE "LastChange", "@LASTCHANGE@"
+             VALUE "Official Build", "@OFFICIAL_BUILD@"
++            VALUE "Comments", "Modified build of Helium: EXEPERT embed, changed by EXEPERT from 2026-12-11 on. Not an official Helium build."
+         END
+     END
+     BLOCK "VarFileInfo"
+--- a/chrome/browser/ui/webui/version/version_ui.cc
++++ b/chrome/browser/ui/webui/version/version_ui.cc
+@@ -126,6 +126,9 @@ void CreateAndAddVersionUIDataSource(Pro
+ 
+ std::string GetProductModifier() {
+   std::vector<std::string> modifier_parts;
++  // EXEPERT embed: this is a modified build of Helium (changed by EXEPERT
++  // from 11 December 2026 on) and says so wherever its version is shown.
++  modifier_parts.emplace_back("modified, EXEPERT embed");
+   if (std::string channel_name =
+           chrome::GetChannelName(chrome::WithExtendedStable(true));
+       !channel_name.empty()) {

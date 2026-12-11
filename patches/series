@@ -4,3 +4,7 @@ helium/windows/updater/winsparkle-drop-3rdparty-deps.patch
 helium/windows/updater/winsparkle-api-extensions.patch
 helium/windows/updater/winsparkle-headless-ui.patch
 helium/windows/updater/winsparkle-no-autolink.patch
+
+exepert/shared-texture-screencast.patch
+exepert/embed-switch.patch
+exepert/modified-build-notice.patch

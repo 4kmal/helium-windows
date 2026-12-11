@@ -1,0 +1,97 @@
+EXEPERT embed: the --exepert-embed switch.
+
+Not part of Helium. Added by EXEPERT on 2026-12-11 to a modified copy of
+Helium (https://github.com/imputnet/helium) and distributed under the same
+terms as Helium's own patches, GPL-3.0.
+
+With --headless a browser has no window, a private in-memory clipboard and
+a user agent that names it "HeadlessChrome". A browser that another program
+embeds as its page engine is windowless as well, but a person is using it.
+With --exepert-embed next to --headless the browser
+
+ * keeps the platform clipboard, so copy and paste work between its pages
+   and every other program,
+ * keeps the user agent of a browser with a window,
+ * does not start Helium's updater (WinSparkle), where a build has one: the
+   embedder ships the browser and replaces it with its own releases.
+
+--- a/base/base_switches.h
++++ b/base/base_switches.h
+@@ -132,6 +132,13 @@ inline constexpr char kWaitForDebugger[]
+ // See flag_descriptions.cc for more details.
+ inline constexpr char kEnableBenchmarking[] = "enable-benchmarking";
+ 
++// EXEPERT embed: the browser runs windowless (--headless) as the page engine
++// of another program, which draws its pages and passes input on to them. With
++// this switch the browser behaves as a browser a person is using rather than
++// as an automated one: it uses the real clipboard, it does not call itself
++// headless in the user agent, and it leaves updating to the embedder.
++inline constexpr char kExepertEmbed[] = "exepert-embed";
++
+ #if BUILDFLAG(IS_WIN)
+ // Disable high-resolution timer on Windows.
+ inline constexpr char kDisableHighResTimer[] = "disable-highres-timer";
+--- a/chrome/browser/chrome_browser_main_win.cc
++++ b/chrome/browser/chrome_browser_main_win.cc
+@@ -770,7 +770,12 @@ void ChromeBrowserMainPartsWin::PostProf
+     return;
+ 
+ #if BUILDFLAG(ENABLE_WINSPARKLE)
+-  helium::InitializeWinSparkle(profile);
++  // EXEPERT embed: the embedder ships this browser and replaces it with its
++  // own releases, so the browser neither looks for updates nor applies any.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kExepertEmbed)) {
++    helium::InitializeWinSparkle(profile);
++  }
+ #endif
+ 
+   // If Chrome was launched by a Progressive Web App launcher that needs to be
+--- a/chrome/browser/headless/chrome_browser_main_extra_parts_headless.cc
++++ b/chrome/browser/headless/chrome_browser_main_extra_parts_headless.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/headless/chrome_browser_main_extra_parts_headless.h"
+ 
++#include "base/base_switches.h"
++#include "base/command_line.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
+ #include "components/headless/clipboard/headless_clipboard.h"
+ 
+@@ -17,7 +19,12 @@ ChromeBrowserMainExtraPartsHeadless::~Ch
+ void ChromeBrowserMainExtraPartsHeadless::PreBrowserStart() {
+   // Headless mode uses platform independent clipboard which we need to set
+   // before generic clipboard implementation sets the platform specific one.
+-  if (IsHeadlessMode()) {
++  //
++  // EXEPERT embed: an embedded browser is used by a person, who expects copy
++  // and paste to work between its pages and every other program, so it keeps
++  // the platform clipboard.
++  if (IsHeadlessMode() && !base::CommandLine::ForCurrentProcess()->HasSwitch(
++                              ::switches::kExepertEmbed)) {
+     SetHeadlessClipboardForCurrentThread();
+   }
+ }
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ #include "base/android/device_info.h"
++#include "base/base_switches.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/logging.h"
+@@ -443,7 +444,11 @@ std::string BuildUserAgentFromProduct(co
+ // depending on the Reduce User-Agent reduction phase features.
+ std::string GetUserAgentInternal() {
+   std::string product = GetProductAndVersion();
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless)) {
++  // EXEPERT embed: an embedded browser is windowless but has a person in
++  // front of it, so it keeps the user agent of a browser with a window.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless) &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          ::switches::kExepertEmbed)) {
+     product.insert(0, "Headless");
+   }
+ 

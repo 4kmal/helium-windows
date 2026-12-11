@@ -1,0 +1,672 @@
+EXEPERT embed: shared-texture screencast for the DevTools Page domain.
+
+Not part of Helium. Added by EXEPERT on 2026-12-11 to a modified copy of
+Helium (https://github.com/imputnet/helium) and distributed under the same
+terms as Helium's own patches, GPL-3.0.
+
+Page.startScreencast gains the `sharedTexture` format (Windows only) and a
+`maxFrameRate` parameter. In that format no pixels cross the DevTools pipe:
+the frame-sink video capturer is asked for GPU-backed frames, as CEF's
+off-screen video consumer does, and each frame is announced by a
+Page.screencastTextureFrame event that carries the NT handle of a BGRA
+Direct3D 11 texture (keyed mutex, key 0), the texture's DXGI token, its
+size, content and update rectangles, time stamps and a frame number. The
+browser keeps the frame, and so keeps the capturer from drawing into the
+texture again, until the client acknowledges it with
+Page.screencastFrameAck, which gains an optional `frameId`.
+
+--- a/content/browser/devtools/devtools_video_consumer.cc
++++ b/content/browser/devtools/devtools_video_consumer.cc
+@@ -7,6 +7,7 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/logging.h"
+ #include "base/memory/shared_memory_mapping.h"
+ #include "cc/paint/skia_paint_canvas.h"
+ #include "components/viz/common/surfaces/subtree_capture_id.h"
+@@ -54,6 +55,19 @@ DevToolsVideoConsumer::DevToolsVideoCons
+ 
+ DevToolsVideoConsumer::~DevToolsVideoConsumer() = default;
+ 
++DevToolsVideoConsumer::TextureFrame::TextureFrame(
++    media::mojom::VideoBufferHandlePtr data,
++    media::mojom::VideoFrameInfoPtr info,
++    const gfx::Rect& content_rect,
++    mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++        callbacks)
++    : data(std::move(data)),
++      info(std::move(info)),
++      content_rect(content_rect),
++      callbacks(std::move(callbacks)) {}
++
++DevToolsVideoConsumer::TextureFrame::~TextureFrame() = default;
++
+ // static
+ SkBitmap DevToolsVideoConsumer::GetSkBitmapFromFrame(
+     scoped_refptr<media::VideoFrame> frame) {
+@@ -113,10 +127,25 @@ void DevToolsVideoConsumer::SetFormat(me
+   }
+ }
+ 
++void DevToolsVideoConsumer::SetTextureFrameCallback(
++    OnTextureFrameCapturedCallback callback) {
++  texture_callback_ = std::move(callback);
++}
++
+ void DevToolsVideoConsumer::InnerStartCapture(
+     std::unique_ptr<viz::ClientFrameSinkVideoCapturer> capturer) {
+   capturer_ = std::move(capturer);
+ 
++  // EXEPERT embed: an embedder that takes shared textures wants every frame
++  // the page produces, at the pace it set with the capture period, so the
++  // capturer's own throttling and animation lock-in are turned off. These are
++  // the settings CEF's off-screen video consumer uses.
++  const bool shared_texture = !texture_callback_.is_null();
++  if (shared_texture) {
++    capturer_->SetAutoThrottlingEnabled(false);
++    capturer_->SetAnimationFpsLockIn(false, 0.0f);
++  }
++
+   // Give |capturer_| the capture parameters.
+   capturer_->SetMinCapturePeriod(min_capture_period_);
+   capturer_->SetMinSizeChangePeriod(kDefaultMinPeriod);
+@@ -125,7 +154,10 @@ void DevToolsVideoConsumer::InnerStartCa
+   capturer_->SetFormat(pixel_format_);
+   if (frame_sink_id_.is_valid())
+     capturer_->ChangeTarget(viz::VideoCaptureTarget(frame_sink_id_));
+-  capturer_->Start(this, viz::mojom::BufferFormatPreference::kDefault);
++  capturer_->Start(
++      this, shared_texture
++                ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
++                : viz::mojom::BufferFormatPreference::kDefault);
+ }
+ 
+ bool DevToolsVideoConsumer::IsValidMinAndMaxFrameSize(
+@@ -146,6 +178,20 @@ void DevToolsVideoConsumer::OnFrameCaptu
+     const gfx::Rect& content_rect,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
++  if (texture_callback_) {
++    // EXEPERT embed: the capturer falls back to shared memory when it cannot
++    // allocate GPU buffers (software compositing). Such a frame is of no use
++    // to an embedder that asked for textures, so it is dropped; letting
++    // `callbacks` go out of scope returns it to the capturer.
++    if (!data->is_gpu_memory_buffer_handle()) {
++      LOG(WARNING) << "Shared-texture screencast: frame is not GPU-backed.";
++      return;
++    }
++    texture_callback_.Run(std::make_unique<TextureFrame>(
++        std::move(data), std::move(info), content_rect, std::move(callbacks)));
++    return;
++  }
++
+   CHECK(data->is_read_only_shmem_region());
+   base::ReadOnlySharedMemoryRegion& shmem_region =
+       data->get_read_only_shmem_region();
+--- a/content/browser/devtools/devtools_video_consumer.h
++++ b/content/browser/devtools/devtools_video_consumer.h
+@@ -10,7 +10,9 @@
+ #include "base/time/time.h"
+ #include "components/viz/host/client_frame_sink_video_capturer.h"
+ #include "content/common/content_export.h"
++#include "media/capture/mojom/video_capture_buffer.mojom.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+ class SkBitmap;
+@@ -28,6 +30,31 @@ class CONTENT_EXPORT DevToolsVideoConsum
+   using OnFrameCapturedCallback =
+       base::RepeatingCallback<void(scoped_refptr<media::VideoFrame> frame)>;
+ 
++  // EXEPERT embed: a frame delivered as a shared GPU texture instead of as
++  // pixels in shared memory. The object owns the texture handle and the
++  // capturer's per-frame callbacks; the capturer does not reuse the texture
++  // until the object is destroyed, so whoever holds it decides how long the
++  // frame stays readable.
++  struct CONTENT_EXPORT TextureFrame {
++    TextureFrame(
++        media::mojom::VideoBufferHandlePtr data,
++        media::mojom::VideoFrameInfoPtr info,
++        const gfx::Rect& content_rect,
++        mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++            callbacks);
++    TextureFrame(const TextureFrame&) = delete;
++    TextureFrame& operator=(const TextureFrame&) = delete;
++    ~TextureFrame();
++
++    media::mojom::VideoBufferHandlePtr data;
++    media::mojom::VideoFrameInfoPtr info;
++    gfx::Rect content_rect;
++    mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++        callbacks;
++  };
++  using OnTextureFrameCapturedCallback =
++      base::RepeatingCallback<void(std::unique_ptr<TextureFrame> frame)>;
++
+   explicit DevToolsVideoConsumer(OnFrameCapturedCallback callback);
+ 
+   DevToolsVideoConsumer(const DevToolsVideoConsumer&) = delete;
+@@ -52,6 +79,13 @@ class CONTENT_EXPORT DevToolsVideoConsum
+                              gfx::Size max_frame_size);
+   void SetFormat(media::VideoPixelFormat format);
+ 
++  // EXEPERT embed: with a non-null `callback`, the next StartCapture() asks
++  // the capturer for GPU-backed frames and hands each one to `callback` as a
++  // TextureFrame; the bitmap callback given to the constructor is then not
++  // used. A null `callback` restores the stock behavior. Takes effect on the
++  // next StartCapture().
++  void SetTextureFrameCallback(OnTextureFrameCapturedCallback callback);
++
+  private:
+   friend class DevToolsVideoConsumerTest;
+ 
+@@ -87,6 +121,9 @@ class CONTENT_EXPORT DevToolsVideoConsum
+   // Callback that is run when a frame is received.
+   const OnFrameCapturedCallback callback_;
+ 
++  // EXEPERT embed: when set, frames are delivered as shared textures.
++  OnTextureFrameCapturedCallback texture_callback_;
++
+   // Capture parameters.
+   base::TimeDelta min_capture_period_;
+   gfx::Size min_frame_size_;
+--- a/content/browser/devtools/protocol/page_handler.cc
++++ b/content/browser/devtools/protocol/page_handler.cc
+@@ -92,6 +92,10 @@
+ #include "content/browser/renderer_host/compositor_impl_android.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/gfx/gpu_memory_buffer_handle.h"
++#endif
++
+ namespace content {
+ namespace protocol {
+ 
+@@ -164,6 +168,31 @@ GetEncoder(const std::string& format, in
+   return protocol::Response::InvalidParams("Invalid image format");
+ }
+ 
++// EXEPERT embed: limits of a `sharedTexture` screencast. The capturer cycles
++// through a pool of 11 textures; every frame the client has not acknowledged,
++// and the one frame kept waiting for it, takes a texture out of that pool, so
++// the number in flight is capped well below the pool size.
++#if BUILDFLAG(IS_WIN)
++constexpr int kMaxTextureFramesInFlight = 6;
++#endif
++constexpr double kMaxScreencastFrameRate = 1000;
++// The capture period used when the client names no frame rate; the same as
++// DevToolsVideoConsumer's default.
++constexpr base::TimeDelta kDefaultScreencastCapturePeriod =
++    base::Milliseconds(10);
++
++#if BUILDFLAG(IS_WIN)
++std::unique_ptr<Page::ScreencastTextureRect> BuildScreencastTextureRect(
++    const gfx::Rect& rect) {
++  return Page::ScreencastTextureRect::Create()
++      .SetX(rect.x())
++      .SetY(rect.y())
++      .SetWidth(rect.width())
++      .SetHeight(rect.height())
++      .Build();
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ // Returns the time at which |frame| was expected to be displayed, which the
+ // capturer records as |reference_time|.
+ base::TimeTicks ScreencastFrameTimestamp(const media::VideoFrame& frame) {
+@@ -619,7 +648,7 @@ void PageHandler::Wire(UberDispatcher* d
+ void PageHandler::RenderWidgetHostVisibilityChanged(
+     RenderWidgetHost* widget_host,
+     bool became_visible) {
+-  if (!screencast_encoder_) {
++  if (!IsScreencastActive()) {
+     return;
+   }
+   NotifyScreencastVisibility(became_visible);
+@@ -1627,8 +1656,9 @@ Response PageHandler::StartScreencast(st
+                                       std::optional<int> max_height,
+                                       std::optional<int> every_nth_frame,
+                                       std::optional<int> max_frames_in_flight,
+-                                      std::optional<bool> send_last_frame) {
+-  if (screencast_encoder_ || media_recorder_) {
++                                      std::optional<bool> send_last_frame,
++                                      std::optional<double> max_frame_rate) {
++  if (IsScreencastActive() || media_recorder_) {
+     return Response::ServerError("Screencast is already active");
+   }
+ 
+@@ -1647,16 +1677,48 @@ Response PageHandler::StartScreencast(st
+   if (every_nth_frame.has_value() && every_nth_frame.value() <= 0) {
+     return Response::InvalidParams("everyNthFrame must be a positive integer");
+   }
+-
+-  auto encoder =
+-      GetEncoder(format.value_or(Page::CaptureScreenshot::FormatEnum::Png),
+-                 quality.value_or(kDefaultScreenshotQuality),
+-                 /* optimize_for_speed= */ true);
+-  if (std::holds_alternative<Response>(encoder)) {
+-    return std::get<Response>(encoder);
+-  }
+-
+-  screencast_encoder_ = std::get<BitmapEncoder>(encoder);
++  // Written so that NaN is refused as well.
++  if (max_frame_rate.has_value() &&
++      !(max_frame_rate.value() >= 1 &&
++        max_frame_rate.value() <= kMaxScreencastFrameRate)) {
++    return Response::InvalidParams("maxFrameRate must be between 1 and 1000");
++  }
++
++  // EXEPERT embed: the `sharedTexture` format sends no pixels over the
++  // protocol. Each frame is announced with the handle of a GPU texture.
++  const bool shared_texture =
++      format.has_value() &&
++      format.value() == Page::StartScreencast::FormatEnum::SharedTexture;
++  if (shared_texture) {
++#if BUILDFLAG(IS_WIN)
++    if (max_frames_in_flight.value_or(1) > kMaxTextureFramesInFlight) {
++      return Response::InvalidParams(
++          "maxFramesInFlight must be at most 6 for the sharedTexture format");
++    }
++    video_consumer_->SetTextureFrameCallback(
++        base::BindRepeating(&PageHandler::OnTextureFrameFromVideoConsumer,
++                            weak_factory_.GetWeakPtr()));
++#else
++    return Response::InvalidParams(
++        "The sharedTexture format is only available on Windows");
++#endif  // BUILDFLAG(IS_WIN)
++  } else {
++    auto encoder =
++        GetEncoder(format.value_or(Page::CaptureScreenshot::FormatEnum::Png),
++                   quality.value_or(kDefaultScreenshotQuality),
++                   /* optimize_for_speed= */ true);
++    if (std::holds_alternative<Response>(encoder)) {
++      return std::get<Response>(encoder);
++    }
++
++    screencast_encoder_ = std::get<BitmapEncoder>(encoder);
++    video_consumer_->SetTextureFrameCallback({});
++  }
++  screencast_shared_texture_ = shared_texture;
++  last_sent_capture_counter_.reset();
++  video_consumer_->SetMinCapturePeriod(
++      max_frame_rate.has_value() ? base::Hertz(max_frame_rate.value())
++                                 : kDefaultScreencastCapturePeriod);
+ 
+   screencast_max_width_ = max_width.value_or(-1);
+   screencast_max_height_ = max_height.value_or(-1);
+@@ -1697,7 +1759,7 @@ void PageHandler::StartScreenRecording(
+     std::optional<int> frame_rate,
+     std::optional<std::string> capture_area,
+     std::unique_ptr<StartScreenRecordingCallback> callback) {
+-  if (screencast_encoder_ || media_recorder_) {
++  if (IsScreencastActive() || media_recorder_) {
+     callback->sendFailure(
+         Response::ServerError("Screencast is already active"));
+     return;
+@@ -1898,17 +1960,36 @@ Response PageHandler::StopScreencast() {
+   screencast_encoder_.Reset();
+   last_frame_metadata_.reset();
+   last_frame_ = SkBitmap();
++  // EXEPERT embed: let go of every texture frame, sent or waiting.
++  screencast_shared_texture_ = false;
++  pending_texture_frame_.reset();
++  texture_frames_in_flight_.clear();
+   if (video_consumer_) {
+     video_consumer_->StopCapture();
+   }
+   return Response::Success();
+ }
+ 
+-Response PageHandler::ScreencastFrameAck(int session_id) {
+-  if (session_id == session_id_) {
+-    --frames_in_flight_;
+-    MaybeSendLastScreencastFrame();
++Response PageHandler::ScreencastFrameAck(int session_id,
++                                         std::optional<int> frame_id) {
++  if (session_id != session_id_) {
++    return Response::Success();
+   }
++  if (screencast_shared_texture_) {
++    // EXEPERT embed: an acknowledgement without a frame id releases the
++    // oldest frame in flight. One for a frame that is not in flight (a second
++    // acknowledgement, say) is ignored.
++    auto it = frame_id.has_value()
++                  ? texture_frames_in_flight_.find(frame_id.value())
++                  : texture_frames_in_flight_.begin();
++    if (it != texture_frames_in_flight_.end()) {
++      texture_frames_in_flight_.erase(it);
++      MaybeSendPendingTextureFrame();
++    }
++    return Response::Success();
++  }
++  --frames_in_flight_;
++  MaybeSendLastScreencastFrame();
+   return Response::Success();
+ }
+ 
+@@ -2124,6 +2205,123 @@ void PageHandler::ScreencastFrameEncoded
+                              std::move(page_metadata), session_id_);
+ }
+ 
++bool PageHandler::IsScreencastActive() const {
++  return screencast_encoder_ || screencast_shared_texture_;
++}
++
++void PageHandler::OnTextureFrameFromVideoConsumer(
++    std::unique_ptr<DevToolsVideoConsumer::TextureFrame> frame) {
++  if (!host_ || !screencast_shared_texture_) {
++    return;
++  }
++
++  if (++frame_counter_ % capture_every_nth_frame_) {
++    return;
++  }
++
++  RenderWidgetHostViewBase* const view =
++      static_cast<RenderWidgetHostViewBase*>(host_->GetView());
++  if (!view) {
++    return;
++  }
++
++  const gfx::Size surface_size = view->GetCompositorViewportPixelSize();
++  if (surface_size.IsEmpty()) {
++    return;
++  }
++
++  // If window has been resized, set the new dimensions.
++  if (surface_size != last_surface_size_) {
++    last_surface_size_ = surface_size;
++    gfx::Size snapshot_size = DetermineSnapshotSize(
++        surface_size, screencast_max_width_, screencast_max_height_);
++    if (!snapshot_size.IsEmpty()) {
++      video_consumer_->SetMinAndMaxFrameSize(snapshot_size, snapshot_size);
++    }
++    return;
++  }
++
++  // The newest frame takes the place of one that is still waiting, which
++  // goes back to the capturer unseen.
++  pending_texture_frame_ = std::move(frame);
++  MaybeSendPendingTextureFrame();
++}
++
++void PageHandler::MaybeSendPendingTextureFrame() {
++  if (!pending_texture_frame_ ||
++      static_cast<int>(texture_frames_in_flight_.size()) >=
++          max_frames_in_flight_) {
++    return;
++  }
++  SendScreencastTextureFrame(std::move(pending_texture_frame_));
++}
++
++bool PageHandler::SendScreencastTextureFrame(
++    std::unique_ptr<DevToolsVideoConsumer::TextureFrame> frame) {
++#if BUILDFLAG(IS_WIN)
++  const media::VideoFrameMetadata& metadata = frame->info->metadata;
++  if (!metadata.device_scale_factor || !metadata.page_scale_factor ||
++      !metadata.root_scroll_offset_x || !metadata.root_scroll_offset_y ||
++      !metadata.top_controls_visible_height) {
++    return false;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  std::unique_ptr<Page::ScreencastFrameMetadata> page_metadata =
++      BuildScreencastFrameMetadata(
++          last_surface_size_, *metadata.device_scale_factor,
++          *metadata.page_scale_factor,
++          gfx::PointF(*metadata.root_scroll_offset_x,
++                      *metadata.root_scroll_offset_y),
++          *metadata.top_controls_visible_height,
++          metadata.reference_time.value_or(now));
++  if (!page_metadata) {
++    return false;
++  }
++
++  const gfx::GpuMemoryBufferHandle& buffer =
++      frame->data->get_gpu_memory_buffer_handle();
++  if (buffer.type != gfx::GpuMemoryBufferType::DXGI_SHARED_HANDLE ||
++      !buffer.dxgi_handle().IsValid()) {
++    return false;
++  }
++  const gfx::DXGIHandle& dxgi_handle = buffer.dxgi_handle();
++
++  // The update rectangle describes the change against the frame the capturer
++  // made just before this one. When that frame never reached the client, the
++  // whole content counts as changed.
++  const gfx::Rect content_rect = frame->content_rect;
++  const std::optional<int> counter = metadata.capture.counter;
++  gfx::Rect update_rect = content_rect;
++  if (metadata.capture.update_rect && counter && last_sent_capture_counter_ &&
++      *counter == *last_sent_capture_counter_ + 1) {
++    update_rect = *metadata.capture.update_rect;
++    update_rect.Intersect(content_rect);
++  }
++  last_sent_capture_counter_ = counter;
++
++  // The value means something only inside this process. A client that
++  // started the browser, or may otherwise open it, duplicates the handle into
++  // itself; the frame, and with it the handle, lives until acknowledged.
++  const std::string handle_value = base::NumberToString(
++      static_cast<uint64_t>(
++          reinterpret_cast<uintptr_t>(dxgi_handle.buffer_handle())));
++  const gfx::Size coded_size = frame->info->coded_size;
++  const int frame_id = next_texture_frame_id_++;
++
++  frontend_->ScreencastTextureFrame(
++      handle_value, dxgi_handle.token().ToString(), coded_size.width(),
++      coded_size.height(), BuildScreencastTextureRect(content_rect),
++      BuildScreencastTextureRect(update_rect), counter.value_or(0),
++      metadata.capture_begin_time.value_or(now).since_origin().InSecondsF(),
++      now.since_origin().InSecondsF(), std::move(page_metadata), session_id_,
++      frame_id);
++  texture_frames_in_flight_[frame_id] = std::move(frame);
++  return true;
++#else
++  return false;
++#endif  // BUILDFLAG(IS_WIN)
++}
++
+ void PageHandler::ScreenshotCaptured(
+     std::unique_ptr<PendingScreenshotRequest> request,
+     const gfx::Image& image) {
+--- a/content/browser/devtools/protocol/page_handler.h
++++ b/content/browser/devtools/protocol/page_handler.h
+@@ -7,6 +7,7 @@
+ 
+ #include <stddef.h>
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -169,7 +170,8 @@ class PageHandler : public DevToolsDomai
+                            std::optional<int> max_height,
+                            std::optional<int> every_nth_frame,
+                            std::optional<int> max_frames_in_flight,
+-                           std::optional<bool> send_last_frame) override;
++                           std::optional<bool> send_last_frame,
++                           std::optional<double> max_frame_rate) override;
+   void StartScreenRecording(
+       std::optional<bool> audio,
+       std::optional<int> max_width,
+@@ -181,7 +183,8 @@ class PageHandler : public DevToolsDomai
+       std::unique_ptr<StopScreenRecordingCallback> callback) override;
+   void OnMediaRecorderFlushed();
+   Response StopScreencast() override;
+-  Response ScreencastFrameAck(int session_id) override;
++  Response ScreencastFrameAck(int session_id,
++                              std::optional<int> frame_id) override;
+ 
+   Response HandleJavaScriptDialog(
+       bool accept,
+@@ -275,6 +278,17 @@ class PageHandler : public DevToolsDomai
+       std::unique_ptr<Page::ScreencastFrameMetadata> metadata,
+       std::optional<std::vector<uint8_t>> data);
+ 
++  // EXEPERT embed: screencast in the `sharedTexture` format. Frames reach the
++  // client as handles to GPU textures and stay untouched by the capturer
++  // until the client acknowledges them.
++  bool IsScreencastActive() const;
++  void OnTextureFrameFromVideoConsumer(
++      std::unique_ptr<DevToolsVideoConsumer::TextureFrame> frame);
++  void MaybeSendPendingTextureFrame();
++  // Returns false when `frame` cannot be announced to the client.
++  bool SendScreencastTextureFrame(
++      std::unique_ptr<DevToolsVideoConsumer::TextureFrame> frame);
++
+   void ScreenshotCaptured(std::unique_ptr<PendingScreenshotRequest> request,
+                           const gfx::Image& image);
+ 
+@@ -317,6 +331,21 @@ class PageHandler : public DevToolsDomai
+   std::unique_ptr<Page::ScreencastFrameMetadata> last_frame_metadata_;
+   SkBitmap last_frame_;
+ 
++  // EXEPERT embed: state of a `sharedTexture` screencast.
++  bool screencast_shared_texture_ = false;
++  int next_texture_frame_id_ = 1;
++  // Capturer counter of the frame sent last; tells whether a frame's update
++  // rectangle is relative to the frame the client saw before it.
++  std::optional<int> last_sent_capture_counter_;
++  // Frames announced to the client and not yet acknowledged, by frame id.
++  // Destroying an entry hands its texture back to the capturer.
++  std::map<int, std::unique_ptr<DevToolsVideoConsumer::TextureFrame>>
++      texture_frames_in_flight_;
++  // The newest frame that could not be sent yet because too many frames were
++  // in flight. It is sent on the next acknowledgement, so the client always
++  // ends up with the page's latest state.
++  std::unique_ptr<DevToolsVideoConsumer::TextureFrame> pending_texture_frame_;
++
+   // |video_consumer_| consumes video frames from FrameSinkVideoCapturerImpl,
+   // and provides PageHandler with these frames via OnFrameFromVideoConsumer.
+   // This is only used if Viz is enabled and if OS is not Android.
+--- a/content/browser/devtools/protocol_config.json
++++ b/content/browser/devtools/protocol_config.json
+@@ -166,7 +166,7 @@
+                     "bringToFront", "setDownloadBehavior", "getAppManifest", "crash", "close", "setWebLifecycleState", "captureSnapshot", "getInstallabilityErrors", "getManifestIcons", "setBypassCSP", "getAppId", "getSubApps", "getSiblingSubApps", "addCompilationCache", "setPrerenderingAllowed",
+                     "addScriptToEvaluateOnNewDocument", "removeScriptToEvaluateOnNewDocument", "addScriptToEvaluateOnLoad", "removeScriptToEvaluateOnLoad"],
+                 "include_events": ["frameDetached", "colorPicked", "interstitialShown", "interstitialHidden", "javascriptDialogOpening",
+-                     "javascriptDialogClosed", "downloadWillBegin", "downloadProgress", "screencastVisibilityChanged", "screencastFrame",
++                     "javascriptDialogClosed", "downloadWillBegin", "downloadProgress", "screencastVisibilityChanged", "screencastFrame", "screencastTextureFrame",
+                      "backForwardCacheNotUsed", "frameStartedLoading", "frameStoppedLoading", "frameStartedNavigating"],
+                 "async": ["captureScreenshot", "navigate", "getAppManifest", "reload", "captureSnapshot", "getInstallabilityErrors", "getManifestIcons", "getAppId", "getSubApps", "getSiblingSubApps", "startScreenRecording", "stopScreenRecording"]
+             },
+--- a/third_party/blink/public/devtools_protocol/domains/Page.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Page.pdl
+@@ -388,6 +388,14 @@ domain Page
+       # Frame swap timestamp as monotonic time.
+       optional Network.MonotonicTime monotonicTimestamp
+ 
++  # EXEPERT embed: a rectangle in texture pixels.
++  experimental type ScreencastTextureRect extends object
++    properties
++      integer x
++      integer y
++      integer width
++      integer height
++
+   # Javascript dialog type.
+   type DialogType extends string
+     enum
+@@ -1038,6 +1046,10 @@ domain Page
+     parameters
+       # Frame number.
+       integer sessionId
++      # EXEPERT embed: for the `sharedTexture` format, the `frameId` of the
++      # `screencastTextureFrame` event to release. Without it the oldest frame
++      # that is still held is released.
++      optional integer frameId
+ 
+   # Searches for given string in resource content.
+   experimental command searchInResource
+@@ -1199,6 +1211,12 @@ domain Page
+       optional enum format
+         jpeg
+         png
++        # EXEPERT embed (Windows only): no image data is sent. Each frame is
++        # announced by a `screencastTextureFrame` event that carries the handle
++        # of a Direct3D 11 texture. `quality` and `sendLastFrame` are not used:
++        # the newest frame that could not be sent is always kept and sent on
++        # the next `screencastFrameAck`.
++        sharedTexture
+       # Compression quality from range [0..100].
+       optional integer quality
+       # Maximum screenshot width.
+@@ -1208,13 +1226,17 @@ domain Page
+       # Send every n-th frame. Must be a positive integer.
+       optional integer everyNthFrame
+       # Maximum number of frames sent until screencastFrameAck is required.
+-      # Defaults to 3. Must be a positive integer.
++      # Defaults to 3. Must be a positive integer, and at most 6 for the
++      # `sharedTexture` format.
+       optional integer maxFramesInFlight
+       # By default, after screencastFrameAck arrives, the next produced frame is sent.
+       # Passing this flag enables storing the last produced frame in memory, which is
+       # immediately sent upon screencastFrameAck. This way, overall performance is
+       # traded for a better latency.
+       optional boolean sendLastFrame
++      # EXEPERT embed: upper limit of the frame rate, in frames per second,
++      # from 1 to 1000. Applies to this page only. Defaults to 100.
++      optional number maxFrameRate
+ 
+   # Starts screencast video recording.
+   experimental command startScreenRecording
+@@ -1788,6 +1810,46 @@ domain Page
+       # Frame number.
+       integer sessionId
+ 
++  # EXEPERT embed: a frame of a screencast started with the `sharedTexture`
++  # format. The frame is a BGRA Direct3D 11 texture shared by NT handle and
++  # guarded by a keyed mutex with key 0. The browser does not draw into the
++  # texture again until the frame is acknowledged with `screencastFrameAck`,
++  # and `handle` stays open until then. A client that draws straight from the
++  # texture therefore acknowledges a frame only once it shows a newer one.
++  experimental event screencastTextureFrame
++    parameters
++      # Value of the texture's NT handle in the browser process, in decimal.
++      # The client duplicates it into its own process to open the texture.
++      string handle
++      # Names the texture behind `handle`. Frames cycle through a small set of
++      # textures, each with a new handle value per frame; a texture the client
++      # has already opened under this token need not be opened again.
++      string token
++      # Width of the texture in pixels.
++      integer width
++      # Height of the texture in pixels.
++      integer height
++      # The part of the texture that shows the page.
++      ScreencastTextureRect contentRect
++      # The part of the texture that differs from the previous frame sent in
++      # this screencast. Equal to `contentRect` when that cannot be told.
++      ScreencastTextureRect updateRect
++      # The capturer's running frame number. A gap between two events means
++      # frames in between were not sent.
++      integer counter
++      # When the capture of this frame began, on the monotonic clock of
++      # `metadata.monotonicTimestamp`. On Windows that clock is
++      # QueryPerformanceCounter, in seconds.
++      number captureBeginTime
++      # When the browser sent this event, on the same clock.
++      number sentTime
++      # Screencast frame metadata.
++      ScreencastFrameMetadata metadata
++      # Number of the screencast, to pass to `screencastFrameAck`.
++      integer sessionId
++      # Number of this frame, to pass to `screencastFrameAck` as `frameId`.
++      integer frameId
++
+   # Fired when the page with currently enabled screencast was shown or hidden `.
+   experimental event screencastVisibilityChanged
+     parameters
+--- a/third_party/blink/renderer/core/inspector/inspector_protocol_config.json
++++ b/third_party/blink/renderer/core/inspector/inspector_protocol_config.json
+@@ -98,7 +98,7 @@
+                     "addScriptToEvaluateOnLoad"
+                 ],
+                 "async": ["getResourceContent", "searchInResource", "createIsolatedWorld"],
+-                "exclude_events": ["screencastFrame", "screencastVisibilityChanged", "colorPicked", "interstitialShown", "interstitialHidden",
++                "exclude_events": ["screencastFrame", "screencastTextureFrame", "screencastVisibilityChanged", "colorPicked", "interstitialShown", "interstitialHidden",
+                                    "javascriptDialogOpening", "javascriptDialogClosed", "navigationRequested", "frameStartedLoading", "frameStoppedLoading"]
+             },
+             {
