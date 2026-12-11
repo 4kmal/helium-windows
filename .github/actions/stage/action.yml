@@ -10,6 +10,9 @@ inputs:
   save_artifact:
     description: Save the build tree for another job
     default: true
+  save_when_finished:
+    description: Also save the build tree when this stage finished the build
+    default: true
   arm:
     description: Build arm binary
     required: false

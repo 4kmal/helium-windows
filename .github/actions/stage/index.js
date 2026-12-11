@@ -18,13 +18,21 @@ async function run() {
     const arm = core.getBooleanInput('arm', {required: false})
     console.log(`artifact: ${from_artifact}, upload_final: ${upload_final}`);
 
+    // EXEPERT embed fork: with HELIUM_ARTIFACT_PASSWORD set, the build tree that
+    // is handed between stages is encrypted, so that it is of no use to others.
+    const artifactPassword = process.env.HELIUM_ARTIFACT_PASSWORD || '';
+    if (artifactPassword)
+        core.setSecret(artifactPassword);
+    const packArgs = artifactPassword ? [`-p${artifactPassword}`, '-mem=AES256'] : [];
+    const unpackArgs = artifactPassword ? [`-p${artifactPassword}`] : [];
+
     const artifact = new DefaultArtifactClient();
     const artifactName = arm ? 'build-artifact-arm64' : 'build-artifact-x86_64';
     if (from_artifact && !upload_final) {
         const artifactInfo = await artifact.getArtifact(artifactName);
         await artifact.downloadArtifact(artifactInfo.artifact.id, {path: 'C:\\helium-windows\\build'});
         await exec.exec('7z', ['x', 'C:\\helium-windows\\build\\artifacts.zip',
-            '-oC:\\helium-windows\\build', '-y']);
+            '-oC:\\helium-windows\\build', '-y', ...unpackArgs]);
         await io.rmRF('C:\\helium-windows\\build\\artifacts.zip');
     }
 
@@ -97,9 +105,13 @@ async function run() {
         Date.now() / 1000 - started_at < 5 * 60 * 60;
     core.setOutput('package_here', package_here);
 
-    if (!package_here && core.getBooleanInput('save_artifact')) {
+    // EXEPERT embed fork: a finished tree is not uploaded when nothing packages it.
+    const save_finished = retCode !== 0 || core.getBooleanInput('save_when_finished');
+
+    if (!package_here && save_finished && core.getBooleanInput('save_artifact')) {
         await exec.exec('7z', ['a', '-tzip', 'C:\\helium-windows\\artifacts.zip',
-            'C:\\helium-windows\\build\\src', '-mx=3', '-mtc=on'], {ignoreReturnCode: true});
+            'C:\\helium-windows\\build\\src', '-mx=3', '-mtc=on', ...packArgs],
+            {ignoreReturnCode: true});
         for (let i = 0; i < 5; ++i) {
             try {
                 await artifact.deleteArtifact(artifactName);

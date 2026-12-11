@@ -1,0 +1,67 @@
+name: EXEPERT embed build stage
+
+# One stage of the chained build. Not upstream's build-stage.yml: nothing is
+# signed or packaged here, and the build tree that is handed to the next stage
+# is encrypted with EMBED_ARTIFACT_PASSWORD.
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        required: true
+        type: string
+      from-artifact:
+        required: true
+        type: boolean
+    secrets:
+      EMBED_ARTIFACT_PASSWORD:
+        required: true
+    outputs:
+      finished:
+        value: ${{ jobs.build.outputs.finished }}
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+    env:
+      HELIUM_ARTIFACT_PASSWORD: ${{ secrets.EMBED_ARTIFACT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-environment
+      - uses: ./.github/actions/stage
+        id: stage
+        with:
+          from_artifact: ${{ inputs.from-artifact }}
+          save_when_finished: false
+      - name: Check that the build starts
+        if: steps.stage.outputs.finished == 'true'
+        shell: pwsh
+        run: |
+          $chrome = 'C:\helium-windows\build\src\out\Default\chrome.exe'
+          (Get-Item $chrome).VersionInfo | Format-List ProductVersion, FileVersion, Comments
+          $profile = Join-Path $env:RUNNER_TEMP 'embed-smoke-profile'
+          $page = 'data:text/html,<title>ok</title><p>embed build starts</p>'
+          & $chrome --headless --no-first-run "--user-data-dir=$profile" --dump-dom $page | Tee-Object smoke.txt
+          if (-not (Select-String -Path smoke.txt -Pattern 'embed build starts' -Quiet)) {
+            throw 'the build did not render the test page'
+          }
+      - name: Remove the build tree artifact
+        if: steps.stage.outputs.finished == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ids = gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" `
+            --jq '.artifacts[] | select(.name == "build-artifact-x86_64") | .id'
+          foreach ($id in $ids) {
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }

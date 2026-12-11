@@ -1,0 +1,142 @@
+name: EXEPERT embed build (x64)
+
+# Builds the patched browser on GitHub-hosted Windows runners in chained stages,
+# as build-steps.yml does, and checks that the result starts. Run by hand only.
+# Nothing is signed, packaged, uploaded as a download or released.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        required: false
+        description: 'Runner image name'
+        default: 'windows-2025'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: embed-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-1:
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: false
+
+  build-2:
+    needs: build-1
+    if: needs.build-1.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-3:
+    needs: build-2
+    if: needs.build-2.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-4:
+    needs: build-3
+    if: needs.build-3.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-5:
+    needs: build-4
+    if: needs.build-4.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-6:
+    needs: build-5
+    if: needs.build-5.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-7:
+    needs: build-6
+    if: needs.build-6.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-8:
+    needs: build-7
+    if: needs.build-7.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-9:
+    needs: build-8
+    if: needs.build-8.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-10:
+    needs: build-9
+    if: needs.build-9.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-11:
+    needs: build-10
+    if: needs.build-10.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  build-12:
+    needs: build-11
+    if: needs.build-11.outputs.finished == 'false'
+    uses: ./.github/workflows/embed-stage.yml
+    secrets: inherit
+    with:
+      runs-on: ${{ inputs.runner }}
+      from-artifact: true
+
+  result:
+    needs: [build-1, build-2, build-3, build-4, build-5, build-6, build-7, build-8, build-9, build-10, build-11, build-12]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless one stage finished the build
+        shell: bash
+        run: |
+          finished='${{ join(needs.*.outputs.finished, ' ') }}'
+          echo "stage results: $finished"
+          case " $finished " in
+            *" true "*) echo "build finished" ;;
+            *) echo "no stage finished the build"; exit 1 ;;
+          esac
