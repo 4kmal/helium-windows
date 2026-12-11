@@ -48,9 +48,9 @@ jobs:
         run: |
           $chrome = 'C:\helium-windows\build\src\out\Default\chrome.exe'
           (Get-Item $chrome).VersionInfo | Format-List ProductVersion, FileVersion, Comments
-          $profile = Join-Path $env:RUNNER_TEMP 'embed-smoke-profile'
+          $userData = Join-Path $env:RUNNER_TEMP 'embed-smoke-profile'
           $page = 'data:text/html,<title>ok</title><p>embed build starts</p>'
-          & $chrome --headless --no-first-run "--user-data-dir=$profile" --dump-dom $page | Tee-Object smoke.txt
+          & $chrome --headless --no-first-run "--user-data-dir=$userData" --dump-dom $page | Tee-Object smoke.txt
           if (-not (Select-String -Path smoke.txt -Pattern 'embed build starts' -Quiet)) {
             throw 'the build did not render the test page'
           }
